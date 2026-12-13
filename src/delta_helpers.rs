@@ -1,5 +1,5 @@
 use crate::{DataTypeOffset, DataTypePartition};
-use deltalake_core::kernel::{Action, Add, Txn};
+use deltalake_core::kernel::{Action, Add, Transaction};
 use deltalake_core::{DeltaTable, DeltaTableError};
 use std::collections::HashMap;
 
@@ -27,7 +27,7 @@ pub(crate) fn build_actions(
 }
 
 pub(crate) fn create_txn_action(txn_app_id: String, offset: DataTypeOffset) -> Action {
-    Action::Txn(Txn {
+    Action::Txn(Transaction {
         app_id: txn_app_id,
         version: offset,
         last_updated: Some(
@@ -52,10 +52,10 @@ pub(crate) async fn try_create_checkpoint(
             table.load_version(version).await?;
         }
 
-        deltalake_core::checkpoints::create_checkpoint(table).await?;
+        deltalake_core::checkpoints::create_checkpoint(table, None).await?;
         log::info!("Created checkpoint version {}.", version);
 
-        let removed = deltalake_core::checkpoints::cleanup_metadata(table).await?;
+        let removed = deltalake_core::checkpoints::cleanup_metadata(table, None).await?;
         if removed > 0 {
             log::info!("Metadata cleanup, removed {} obsolete logs.", removed);
         }
@@ -76,5 +76,5 @@ pub(crate) fn last_txn_version(table: &DeltaTable, txn_id: &str) -> Option<i64> 
     table
         .get_app_transaction_version()
         .get(txn_id)
-        .map(|v| v.to_owned())
+        .map(|t| t.version)
 }

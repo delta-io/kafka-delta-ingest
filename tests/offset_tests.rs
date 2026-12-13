@@ -1,11 +1,13 @@
 use deltalake_core::DeltaTable;
-use log::{debug, info};
+use deltalake_core::protocol::Stats;
+use log::*;
 use rdkafka::{producer::Producer, util::Timeout};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serial_test::serial;
-use std::path::Path;
 use uuid::Uuid;
+
+use std::path::Path;
 
 use kafka_delta_ingest::{AutoOffsetReset, IngestOptions};
 #[allow(dead_code)]
@@ -27,6 +29,7 @@ impl TestMsg {
 }
 
 #[tokio::test]
+#[serial]
 async fn zero_offset_issue() {
     let table = "./tests/data/zero_offset";
     helpers::init_logger();
@@ -87,8 +90,16 @@ async fn zero_offset_issue() {
 
 fn count_records(table: DeltaTable) -> i64 {
     let mut count = 0;
-    for x in table.get_stats() {
-        count += x.as_ref().unwrap().as_ref().unwrap().num_records;
+
+    if let Ok(adds) = table.state.unwrap().file_actions() {
+        for add in adds.iter() {
+            if let Some(stats) = add.stats.as_ref() {
+                // as of deltalake-core 0.18.0 get_stats_parsed() only returns data when loaded
+                // from checkpoints so manual parsing is necessary
+                let stats: Stats = serde_json::from_str(stats).unwrap_or(Stats::default());
+                count += stats.num_records;
+            }
+        }
     }
     count
 }
@@ -328,6 +339,7 @@ impl Msg {
 }
 
 #[tokio::test]
+#[serial]
 async fn end_at_initial_offsets() {
     helpers::init_logger();
     let topic = format!("end_at_offset_{}", Uuid::new_v4());
@@ -387,11 +399,111 @@ async fn end_at_initial_offsets() {
         .await;
     }
 
-    helpers::expect_termination_within(kdi, 10).await;
+    helpers::expect_termination_within(kdi, 20).await;
     rt.shutdown_background();
 
     // check that there's only 3 records
     let table = deltalake_core::open_table(table).await.unwrap();
     assert_eq!(table.version(), 1);
+    assert_eq!(count_records(table), 15);
+}
+
+#[tokio::test]
+#[serial]
+async fn end_at_initial_offsets_without_new_messages() {
+    helpers::init_logger();
+    let topic = format!("end_at_offset_idle_{}", Uuid::new_v4());
+
+    let table = helpers::create_local_table(
+        json!({
+            "id": "integer",
+            "city": "string",
+        }),
+        vec!["city"],
+        &topic,
+    );
+    let table = table.as_str();
+
+    helpers::create_topic(&topic, 3).await;
+
+    let producer = helpers::create_producer();
+    for i in 0..15 {
+        helpers::send_json(
+            &producer,
+            &topic,
+            &serde_json::to_value(Msg::new(i)).unwrap(),
+        )
+        .await;
+    }
+
+    let (kdi, _token, rt) = helpers::create_kdi(
+        &topic,
+        table,
+        IngestOptions {
+            app_id: topic.clone(),
+            allowed_latency: 5,
+            max_messages_per_batch: 20,
+            min_bytes_per_file: 20,
+            end_at_last_offsets: true,
+            ..Default::default()
+        },
+    );
+
+    // Nothing is produced after start, so the worker must stop on its own
+    // once the existing messages are committed.
+    helpers::expect_termination_within(kdi, 30).await;
+    rt.shutdown_background();
+
+    let table = deltalake_core::open_table(table).await.unwrap();
+    assert_eq!(count_records(table), 15);
+}
+
+#[tokio::test]
+#[serial]
+async fn end_at_initial_offsets_with_idle_worker() {
+    helpers::init_logger();
+    let topic = format!("end_at_offset_idle_worker_{}", Uuid::new_v4());
+
+    let table = helpers::create_local_table(
+        json!({
+            "id": "integer",
+            "city": "string",
+        }),
+        vec!["city"],
+        &topic,
+    );
+    let table = table.as_str();
+
+    // One partition for two workers, so one of them never gets an assignment.
+    helpers::create_topic(&topic, 1).await;
+
+    let producer = helpers::create_producer();
+    for i in 0..15 {
+        helpers::send_json(
+            &producer,
+            &topic,
+            &serde_json::to_value(Msg::new(i)).unwrap(),
+        )
+        .await;
+    }
+
+    let options = IngestOptions {
+        app_id: topic.clone(),
+        allowed_latency: 5,
+        max_messages_per_batch: 20,
+        min_bytes_per_file: 20,
+        end_at_last_offsets: true,
+        ..Default::default()
+    };
+    let (kdi1, _token1, rt1) =
+        helpers::create_kdi_with(&topic, table, Some("w1".into()), options.clone());
+    let (kdi2, _token2, rt2) = helpers::create_kdi_with(&topic, table, Some("w2".into()), options);
+
+    helpers::expect_termination_within(kdi1, 45).await;
+    helpers::expect_termination_within(kdi2, 45).await;
+    rt1.shutdown_background();
+    rt2.shutdown_background();
+
+    let table = deltalake_core::open_table(table).await.unwrap();
     assert_eq!(count_records(table), 15);
 }

@@ -2,8 +2,8 @@
 #[allow(deprecated)]
 use deltalake_core::arrow::{
     array::{
-        as_boolean_array, as_primitive_array, as_struct_array, make_array, Array, ArrayData,
-        StructArray,
+        Array, ArrayData, StructArray, as_boolean_array, as_primitive_array, as_struct_array,
+        make_array,
     },
     buffer::MutableBuffer,
     datatypes::Schema as ArrowSchema,
@@ -12,7 +12,7 @@ use deltalake_core::arrow::{
     json::reader::ReaderBuilder,
     record_batch::*,
 };
-use deltalake_core::parquet::format::FileMetaData;
+use deltalake_core::kernel::transaction::CommitBuilder;
 use deltalake_core::parquet::{
     arrow::ArrowWriter,
     basic::{Compression, LogicalType},
@@ -24,13 +24,13 @@ use deltalake_core::parquet::{
 use deltalake_core::protocol::DeltaOperation;
 use deltalake_core::protocol::SaveMode;
 use deltalake_core::{
-    kernel::{Action, Add, Schema},
-    protocol::{ColumnCountStat, ColumnValueStat, Stats},
-    storage::ObjectStoreRef,
-    table::DeltaTableMetaData,
     DeltaTable, DeltaTableError, ObjectStoreError,
+    kernel::{Action, Add, Schema},
+    logstore::ObjectStoreRef,
+    protocol::{ColumnCountStat, ColumnValueStat, Stats},
 };
-use log::{error, info, warn};
+use deltalake_core::{kernel::transaction::TableReference, parquet::format::FileMetaData};
+use log::{info, warn};
 use serde_json::{Number, Value};
 use std::collections::HashMap;
 use std::convert::TryFrom;
@@ -58,7 +58,9 @@ pub enum DataWriterError {
     MissingPartitionColumn(String),
 
     /// The Arrow RecordBatch schema does not match the expected schema.
-    #[error("Arrow RecordBatch schema does not match: RecordBatch schema: {record_batch_schema}, {expected_schema}")]
+    #[error(
+        "Arrow RecordBatch schema does not match: RecordBatch schema: {record_batch_schema}, {expected_schema}"
+    )]
     SchemaMismatch {
         /// The record batch schema.
         record_batch_schema: SchemaRef,
@@ -231,7 +233,9 @@ impl DataArrowWriter {
         json_buffer: Vec<Value>,
         parquet_error: ParquetError,
     ) -> Result<(), Box<DataWriterError>> {
-        warn!("Failed with parquet error while writing record batch. Attempting quarantine of bad records.");
+        warn!(
+            "Failed with parquet error while writing record batch. Attempting quarantine of bad records."
+        );
         let (good, bad) = quarantine_failed_parquet_rows(arrow_schema.clone(), json_buffer)?;
         let record_batch = record_batch_from_json(arrow_schema, good.as_slice())?;
         self.write_record_batch(partition_columns, record_batch)
@@ -367,11 +371,10 @@ impl DataWriter {
     /// Retrieves the latest schema from table, compares to the current and updates if changed.
     /// When schema is updated then `true` is returned which signals the caller that parquet
     /// created file or arrow batch should be revisited.
-    pub fn update_schema(
-        &mut self,
-        metadata: &DeltaTableMetaData,
-    ) -> Result<bool, Box<DataWriterError>> {
-        let schema: ArrowSchema = <ArrowSchema as TryFrom<&Schema>>::try_from(&metadata.schema)?;
+    pub fn update_schema(&mut self, table: &DeltaTable) -> Result<bool, Box<DataWriterError>> {
+        let metadata = table.metadata().unwrap();
+        let schema: ArrowSchema =
+            <ArrowSchema as TryFrom<&Schema>>::try_from(table.schema().unwrap())?;
 
         let schema_updated = self.arrow_schema_ref.as_ref() != &schema
             || self.partition_columns != metadata.partition_columns;
@@ -464,7 +467,7 @@ impl DataWriter {
             self.storage
                 .put(
                     &deltalake_core::Path::parse(&path).unwrap(),
-                    bytes::Bytes::copy_from_slice(obj_bytes.as_slice()),
+                    bytes::Bytes::copy_from_slice(obj_bytes.as_slice()).into(),
                 )
                 .await?;
 
@@ -585,20 +588,20 @@ impl DataWriter {
         self.write(values).await?;
         let mut adds = self.write_parquet_files(&table.table_uri()).await?;
         let actions = adds.drain(..).map(Action::Add).collect();
-        let version = deltalake_core::operations::transaction::commit(
-            table.log_store().clone().as_ref(),
-            &actions,
-            DeltaOperation::Write {
-                mode: SaveMode::Append,
-                partition_by: Some(self.partition_columns.clone()),
-                predicate: None,
-            },
-            &table.state,
-            None,
-        )
-        .await?;
-
-        Ok(version)
+        let commit = CommitBuilder::default()
+            .with_max_retries(100) //We increase this from the default 15 times because (at leat for Azure) this  may fail in case of to frequent writes (which happen if many messages arrive in the dead letter queue)
+            .with_actions(actions)
+            .build(
+                table.state.as_ref().map(|s| s as &dyn TableReference),
+                table.log_store().clone(),
+                DeltaOperation::Write {
+                    mode: SaveMode::Append,
+                    partition_by: Some(self.partition_columns.clone()),
+                    predicate: None,
+                },
+            )
+            .await?;
+        Ok(commit.version)
     }
 }
 
@@ -624,7 +627,8 @@ fn quarantine_failed_parquet_rows(
     let mut bad: Vec<BadValue> = Vec::new();
 
     for value in values {
-        let record_batch = record_batch_from_json(arrow_schema.clone(), &[value.clone()])?;
+        let record_batch =
+            record_batch_from_json(arrow_schema.clone(), std::slice::from_ref(&value))?;
 
         let cursor = InMemoryWriteableCursor::default();
         let mut writer = ArrowWriter::try_new(cursor.clone(), arrow_schema.clone(), None)?;
@@ -858,7 +862,7 @@ fn min_and_max_from_parquet_statistics(
 
     let stats_with_min_max: Vec<&Statistics> = statistics
         .iter()
-        .filter(|s| s.has_min_max_set())
+        .filter(|s| s.min_bytes_opt().is_some() && s.max_bytes_opt().is_some())
         .copied()
         .collect();
 
@@ -894,13 +898,21 @@ fn min_and_max_from_parquet_statistics(
     let min_array = arrow_array_from_bytes(
         data_type.clone(),
         arrow_buffer_capacity,
-        stats_with_min_max.iter().map(|s| s.min_bytes()).collect(),
+        // The stats should always exist in stats_with_min_max but defaulting to zero to avoid a
+        // panic
+        stats_with_min_max
+            .iter()
+            .map(|s| s.min_bytes_opt().unwrap_or(&[0]))
+            .collect(),
     )?;
 
     let max_array = arrow_array_from_bytes(
         data_type.clone(),
         arrow_buffer_capacity,
-        stats_with_min_max.iter().map(|s| s.max_bytes()).collect(),
+        stats_with_min_max
+            .iter()
+            .map(|s| s.max_bytes_opt().unwrap_or(&[0]))
+            .collect(),
     )?;
 
     match data_type {
@@ -992,7 +1004,7 @@ fn min_max_strings_from_stats(
 ) -> (Option<Value>, Option<Value>) {
     let min_string_candidates = stats_with_min_max
         .iter()
-        .filter_map(|s| std::str::from_utf8(s.min_bytes()).ok());
+        .filter_map(|s| std::str::from_utf8(s.min_bytes_opt().unwrap_or(&[0])).ok());
 
     let min_value = min_string_candidates
         .min()
@@ -1000,7 +1012,7 @@ fn min_max_strings_from_stats(
 
     let max_string_candidates = stats_with_min_max
         .iter()
-        .filter_map(|s| std::str::from_utf8(s.max_bytes()).ok());
+        .filter_map(|s| std::str::from_utf8(s.max_bytes_opt().unwrap_or(&[0])).ok());
 
     let max_value = max_string_candidates
         .max()
@@ -1058,7 +1070,6 @@ fn create_add(
         path,
         size,
         partition_values: partition_values.to_owned(),
-        partition_values_parsed: None,
         modification_time,
         data_change: true,
         stats: Some(stats_string),
@@ -1162,7 +1173,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(add.len(), 1);
-        let stats = add[0].get_stats().unwrap().unwrap();
+        let stats: deltalake_core::protocol::Stats =
+            serde_json::from_str(&add[0].stats.as_ref().unwrap()).expect("Failed to parse stats");
 
         let min_max_keys = vec!["meta", "some_int", "some_string", "some_bool"];
         let mut null_count_keys = vec!["some_list", "some_nested_list"];

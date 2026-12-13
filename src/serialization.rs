@@ -1,12 +1,22 @@
-use std::{borrow::BorrowMut, convert::TryFrom, io::Cursor, path::PathBuf};
-
+use crate::{MessageDeserializationError, MessageFormat, dead_letters::DeadLetter};
 use async_trait::async_trait;
+use dashmap::DashMap;
+use flate2::read::GzDecoder;
 use schema_registry_converter::async_impl::{
     easy_avro::EasyAvroDecoder, easy_json::EasyJsonDecoder, schema_registry::SrSettings,
 };
 use serde_json::Value;
 
-use crate::{dead_letters::DeadLetter, MessageDeserializationError, MessageFormat};
+// use crate::avro_canonical_schema_workaround::parse_into_canonical_form;
+use apache_avro::{GenericSingleObjectReader, Schema, rabin::Rabin};
+use std::{
+    borrow::BorrowMut,
+    convert::{TryFrom, TryInto},
+    io::{Cursor, Read},
+    path::PathBuf,
+};
+
+use log::debug;
 
 #[async_trait]
 pub(crate) trait MessageDeserializer {
@@ -17,20 +27,22 @@ pub(crate) trait MessageDeserializer {
 }
 
 pub(crate) struct MessageDeserializerFactory {}
+
 impl MessageDeserializerFactory {
     pub fn try_build(
         input_format: &MessageFormat,
+        decompress_gzip: bool, // Add this parameter
     ) -> Result<Box<dyn MessageDeserializer + Send>, anyhow::Error> {
         match input_format {
             MessageFormat::Json(data) => match data {
-                crate::SchemaSource::None => Ok(Self::json_default()),
+                crate::SchemaSource::None => Ok(Self::json_default(decompress_gzip)),
                 crate::SchemaSource::SchemaRegistry(sr) => {
                     match Self::build_sr_settings(sr).map(JsonDeserializer::from_schema_registry) {
                         Ok(s) => Ok(Box::new(s)),
                         Err(e) => Err(e),
                     }
                 }
-                crate::SchemaSource::File(_) => Ok(Self::json_default()),
+                crate::SchemaSource::File(_) => Ok(Self::json_default(decompress_gzip)),
             },
             MessageFormat::Avro(data) => match data {
                 crate::SchemaSource::None => Ok(Box::<AvroSchemaDeserializer>::default()),
@@ -47,12 +59,16 @@ impl MessageDeserializerFactory {
                     }
                 }
             },
-            _ => Ok(Box::new(DefaultDeserializer {})),
+            MessageFormat::SoeAvro(path) => match SoeAvroDeserializer::try_from_path(path) {
+                Ok(s) => Ok(Box::new(s)),
+                Err(e) => Err(e),
+            },
+            _ => Ok(Box::new(DefaultDeserializer::new(decompress_gzip))),
         }
     }
 
-    fn json_default() -> Box<dyn MessageDeserializer + Send> {
-        Box::new(DefaultDeserializer {})
+    fn json_default(decompress_gzip: bool) -> Box<dyn MessageDeserializer + Send> {
+        Box::new(DefaultDeserializer::new(decompress_gzip))
     }
 
     fn build_sr_settings(registry_url: &url::Url) -> Result<SrSettings, anyhow::Error> {
@@ -65,7 +81,7 @@ impl MessageDeserializerFactory {
         if let Ok(username) = std::env::var("SCHEMA_REGISTRY_USERNAME") {
             builder.set_basic_authorization(
                 username.as_str(),
-                std::option_env!("SCHEMA_REGISTRY_PASSWORD"),
+                std::env::var("SCHEMA_REGISTRY_PASSWORD").ok().as_deref(),
             );
         }
 
@@ -80,16 +96,41 @@ impl MessageDeserializerFactory {
     }
 }
 
-struct DefaultDeserializer {}
+struct DefaultDeserializer {
+    decompress_gzip: bool,
+}
+
+impl DefaultDeserializer {
+    pub fn new(decompress_gzip: bool) -> Self {
+        DefaultDeserializer { decompress_gzip }
+    }
+
+    fn decompress(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+        let mut decoder = GzDecoder::new(bytes);
+        let mut decompressed_data = Vec::new();
+        decoder.read_to_end(&mut decompressed_data)?;
+        Ok(decompressed_data)
+    }
+}
 
 #[async_trait]
 impl MessageDeserializer for DefaultDeserializer {
     async fn deserialize(&mut self, payload: &[u8]) -> Result<Value, MessageDeserializationError> {
-        let value: Value = match serde_json::from_slice(payload) {
+        let payload = if self.decompress_gzip {
+            Self::decompress(payload).map_err(|e| {
+                MessageDeserializationError::JsonDeserialization {
+                    dead_letter: DeadLetter::from_failed_deserialization(payload, e.to_string()),
+                }
+            })?
+        } else {
+            payload.to_vec()
+        };
+
+        let value: Value = match serde_json::from_slice(&payload) {
             Ok(v) => v,
             Err(e) => {
                 return Err(MessageDeserializationError::JsonDeserialization {
-                    dead_letter: DeadLetter::from_failed_deserialization(payload, e.to_string()),
+                    dead_letter: DeadLetter::from_failed_deserialization(&payload, e.to_string()),
                 });
             }
         };
@@ -102,6 +143,11 @@ struct AvroDeserializer {
     decoder: EasyAvroDecoder,
 }
 
+struct SoeAvroDeserializer {
+    //Deserializer for avro single object encoding
+    decoders: DashMap<i64, GenericSingleObjectReader>,
+}
+
 #[derive(Default)]
 struct AvroSchemaDeserializer {
     schema: Option<apache_avro::Schema>,
@@ -109,6 +155,58 @@ struct AvroSchemaDeserializer {
 
 struct JsonDeserializer {
     decoder: EasyJsonDecoder,
+}
+
+#[async_trait]
+impl MessageDeserializer for SoeAvroDeserializer {
+    async fn deserialize(
+        &mut self,
+        message_bytes: &[u8],
+    ) -> Result<Value, MessageDeserializationError> {
+        let key = Self::extract_message_fingerprint(message_bytes).map_err(|e| {
+            MessageDeserializationError::AvroDeserialization {
+                dead_letter: DeadLetter::from_failed_deserialization(message_bytes, e.to_string()),
+            }
+        })?;
+
+        let decoder =
+            self.decoders
+                .get(&key)
+                .ok_or(MessageDeserializationError::AvroDeserialization {
+                    dead_letter: DeadLetter::from_failed_deserialization(
+                        message_bytes,
+                        format!(
+                            "Unkown schema with fingerprint {}",
+                            message_bytes[2..10]
+                                .iter()
+                                .map(|byte| format!("{:02x}", byte))
+                                .collect::<Vec<String>>()
+                                .join("")
+                        ),
+                    ),
+                })?;
+        let mut reader = Cursor::new(message_bytes);
+
+        match decoder.read_value(&mut reader) {
+            Ok(drs) => match Value::try_from(drs) {
+                Ok(v) => Ok(v),
+                Err(e) => Err(MessageDeserializationError::AvroDeserialization {
+                    dead_letter: DeadLetter::from_failed_deserialization(
+                        message_bytes,
+                        e.to_string(),
+                    ),
+                }),
+            },
+            Err(e) => {
+                return Err(MessageDeserializationError::AvroDeserialization {
+                    dead_letter: DeadLetter::from_failed_deserialization(
+                        message_bytes,
+                        e.to_string(),
+                    ),
+                });
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -252,9 +350,9 @@ impl AvroSchemaDeserializer {
         match std::fs::read_to_string(file) {
             Ok(content) => match apache_avro::Schema::parse_str(&content) {
                 Ok(s) => Ok(AvroSchemaDeserializer { schema: Some(s) }),
-                Err(e) => Err(anyhow::format_err!("{}", e.to_string())),
+                Err(e) => Err(anyhow::format_err!("{}", e)),
             },
-            Err(e) => Err(anyhow::format_err!("{}", e.to_string())),
+            Err(e) => Err(anyhow::format_err!("{}", e)),
         }
     }
 }
@@ -264,6 +362,80 @@ impl AvroDeserializer {
         AvroDeserializer {
             decoder: EasyAvroDecoder::new(sr_settings),
         }
+    }
+}
+
+impl SoeAvroDeserializer {
+    pub(crate) fn try_from_path(path: &PathBuf) -> Result<Self, anyhow::Error> {
+        if path.is_file() {
+            let (key, seo_reader) = Self::read_single_schema_file(path)?;
+            debug!(
+                "Loaded schema {:?} with key (i64 rep of fingerprint) {:?}",
+                path, key
+            );
+            let map: DashMap<i64, GenericSingleObjectReader> = DashMap::with_capacity(1);
+            map.insert(key, seo_reader);
+            Ok(SoeAvroDeserializer { decoders: map })
+        } else if path.is_dir() {
+            let decoders = path
+                .read_dir()?
+                .map(|file| {
+                    let file_path = file?.path();
+                    let value = Self::read_single_schema_file(&file_path)?;
+                    Ok(value)
+                })
+                .collect::<anyhow::Result<DashMap<_, _>>>()?;
+
+            Ok(SoeAvroDeserializer { decoders })
+        } else {
+            Err(anyhow::format_err!("Path '{:?}' does not exists", path))
+        }
+    }
+
+    fn read_single_schema_file(
+        path: &PathBuf,
+    ) -> Result<(i64, GenericSingleObjectReader), anyhow::Error> {
+        match std::fs::read_to_string(path) {
+            Ok(content) => match Schema::parse_str(&content) {
+                Ok(s) => {
+                    let fingerprint = s.fingerprint::<Rabin>().bytes;
+                    let fingerprint = fingerprint
+                        .try_into()
+                        .expect("Rabin fingerprints are 8 bytes");
+                    let key = Self::fingerprint_to_i64(fingerprint);
+                    match GenericSingleObjectReader::new(s) {
+                        Ok(decoder) => Ok((key, decoder)),
+                        Err(e) => Err(anyhow::format_err!(
+                            "Schema file '{:?}'; Error: {}",
+                            path,
+                            e
+                        )),
+                    }
+                }
+                Err(e) => Err(anyhow::format_err!(
+                    "Schema file '{:?}'; Error: {}",
+                    path,
+                    e
+                )),
+            },
+            Err(e) => Err(anyhow::format_err!(
+                "Schema file '{:?}'; Error: {}",
+                path,
+                e
+            )),
+        }
+    }
+
+    fn extract_message_fingerprint(msg: &[u8]) -> Result<i64, anyhow::Error> {
+        msg.get(2..10)
+            .ok_or(anyhow::anyhow!(
+                "Message does not contain a valid fingerprint"
+            ))
+            .map(|x| Self::fingerprint_to_i64(x.try_into().expect("Slice must be 8 bytes long")))
+    }
+
+    fn fingerprint_to_i64(msg: [u8; 8]) -> i64 {
+        i64::from_le_bytes(msg)
     }
 }
 

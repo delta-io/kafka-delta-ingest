@@ -1,7 +1,7 @@
 use chrono::prelude::*;
 use jmespatch::{
-    functions::{ArgumentType, CustomFunction, Signature},
     Context, ErrorReason, Expression, JmespathError, Rcvar, Runtime, RuntimeError, Variable,
+    functions::{ArgumentType, CustomFunction, Signature},
 };
 use rdkafka::Message;
 use serde_json::{Map, Value};
@@ -77,8 +77,16 @@ lazy_static! {
             Box::new(create_epoch_seconds_to_iso8601_fn()),
         );
         runtime.register_function(
+            "epoch_millis_to_iso8601",
+            Box::new(create_epoch_millis_to_iso8601_fn()),
+        );
+        runtime.register_function(
             "epoch_micros_to_iso8601",
             Box::new(create_epoch_micros_to_iso8601_fn()),
+        );
+        runtime.register_function(
+            "epoch_millis_to_micro",
+            Box::new(create_epoch_millis_to_micro_fn()),
         );
         runtime
     };
@@ -184,10 +192,24 @@ fn create_epoch_seconds_to_iso8601_fn() -> CustomFunction {
 }
 
 // TODO: Consolidate these custom function factories
+fn create_epoch_millis_to_iso8601_fn() -> CustomFunction {
+    CustomFunction::new(
+        Signature::new(vec![ArgumentType::Number], None),
+        Box::new(jmespath_epoch_millis_to_iso8601),
+    )
+}
+
 fn create_epoch_micros_to_iso8601_fn() -> CustomFunction {
     CustomFunction::new(
         Signature::new(vec![ArgumentType::Number], None),
         Box::new(jmespath_epoch_micros_to_iso8601),
+    )
+}
+
+fn create_epoch_millis_to_micro_fn() -> CustomFunction {
+    CustomFunction::new(
+        Signature::new(vec![ArgumentType::Number], None),
+        Box::new(jmespath_epoch_millis_to_micro),
     )
 }
 
@@ -214,12 +236,14 @@ fn substr(args: &[Rcvar], context: &mut Context) -> Result<Rcvar, JmespathError>
 
 enum EpochUnit {
     Seconds(i64),
+    Milliseconds(i64),
     Microseconds(i64),
 }
 
 fn iso8601_from_epoch(epoch_unit: EpochUnit) -> String {
     let dt = match epoch_unit {
         EpochUnit::Seconds(s) => Utc.timestamp_nanos(s * 1_000_000_000),
+        EpochUnit::Milliseconds(ms) => Utc.timestamp_nanos(ms * 1_000_000),
         EpochUnit::Microseconds(u) => Utc.timestamp_nanos(u * 1000),
     };
 
@@ -236,6 +260,16 @@ fn jmespath_epoch_seconds_to_iso8601(
     Ok(Arc::new(variable))
 }
 
+fn jmespath_epoch_millis_to_iso8601(
+    args: &[Rcvar],
+    context: &mut Context,
+) -> Result<Rcvar, JmespathError> {
+    let millis = i64_from_args(args, context, 0)?;
+    let value = serde_json::Value::String(iso8601_from_epoch(EpochUnit::Milliseconds(millis)));
+    let variable = Variable::try_from(value)?;
+    Ok(Arc::new(variable))
+}
+
 fn jmespath_epoch_micros_to_iso8601(
     args: &[Rcvar],
     context: &mut Context,
@@ -243,6 +277,14 @@ fn jmespath_epoch_micros_to_iso8601(
     let micros = i64_from_args(args, context, 0)?;
     let value = serde_json::Value::String(iso8601_from_epoch(EpochUnit::Microseconds(micros)));
     let variable = Variable::try_from(value)?;
+    Ok(Arc::new(variable))
+}
+fn jmespath_epoch_millis_to_micro(
+    args: &[Rcvar],
+    context: &mut Context,
+) -> Result<Rcvar, JmespathError> {
+    let millis = i64_from_args(args, context, 0)?;
+    let variable = Variable::Number((millis * 1000).into());
     Ok(Arc::new(variable))
 }
 
@@ -561,6 +603,41 @@ mod tests {
         let dt = iso8601_from_epoch(EpochUnit::Microseconds(1626823098000000));
 
         assert_eq!(expected_iso, dt);
+    }
+
+    #[test]
+    fn test_epoch_millis_to_micro() {
+        let mut test_value = json!({
+            "name": "A",
+            "modified": 1732279537028u64,
+        });
+
+        let test_message = OwnedMessage::new(
+            Some(test_value.to_string().into_bytes()),
+            None,
+            "test".to_string(),
+            rdkafka::Timestamp::NotAvailable,
+            0,
+            0,
+            None,
+        );
+
+        let mut transforms = HashMap::new();
+
+        transforms.insert(
+            "modified_micros".to_string(),
+            "epoch_millis_to_micro(modified)".to_string(),
+        );
+
+        let transformer = Transformer::from_transforms(&transforms).unwrap();
+
+        transformer
+            .transform(&mut test_value, Some(&test_message))
+            .unwrap();
+
+        let modified_date = test_value.get("modified_micros").unwrap().as_u64().unwrap();
+
+        assert_eq!(1732279537028000u64, modified_date);
     }
 
     #[test]
